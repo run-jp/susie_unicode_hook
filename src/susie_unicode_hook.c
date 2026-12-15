@@ -9,6 +9,7 @@
 #include <shlobj.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <stdint.h>
 #include "version.h"
 
@@ -221,6 +222,9 @@ static void GetAsciiExt(const WCHAR *wname, char *out, size_t outsize)
         if (c > 0x7E) { out[0] = 0; return; } /* 拡張子自体が非ASCIIなら諦める */
         out[i] = (char)c;
     }
+    /* 長すぎて途中で切れる拡張子も諦める (切れた拡張子のエイリアスから
+       拡張子違いのファイルを探すと、実在しない拡張子に付け替えてしまうため) */
+    if (dot[i]) { out[0] = 0; return; }
     out[i] = 0;
 }
 
@@ -309,9 +313,105 @@ static void RegisterAliasEx(const WCHAR *realFullPath, const WCHAR *realFileName
     Log("ALIAS登録(共有,%s): %s -> %s", isDirectory ? "dir" : "file", alias, W2U(realFullPath));
 }
 
+/* 仮想ANSIファイル名 "SUFxxxxxxxxxxxx.ext" のうち、拡張子を除いた
+   "SUFxxxxxxxxxxxx" (ステム) の長さを返す。仮想ANSIファイル名の形をしていなければ 0 */
+#define ALIAS_STEM_LEN 15 /* "SUF" + 16進12桁 */
+static size_t GetFileAliasStemLen(const char *component)
+{
+    if (_strnicmp(component, "SUF", 3) != 0) return 0;
+    for (size_t i = 3; i < ALIAS_STEM_LEN; i++) {
+        if (!isxdigit((unsigned char)component[i])) return 0;
+    }
+    if (component[ALIAS_STEM_LEN] != '.' && component[ALIAS_STEM_LEN] != '\0') return 0;
+    return ALIAS_STEM_LEN;
+}
+
+/* パスの最後の階層の拡張子を dotExtA (".zip" 等。""なら拡張子なし) に付け替える
+   拡張子とみなすのは、仮想ANSI名に付ける拡張子と同じ GetAsciiExt の範囲だけ
+   (非ASCIIの拡張子は仮想ANSI名に現れないので、ステムの一部として残す) */
+static void ReplaceFileExtW(WCHAR *path, size_t size, const char *dotExtA)
+{
+    WCHAR *lastBs = wcsrchr(path, L'\\');
+    WCHAR *name = lastBs ? lastBs + 1 : path;
+    char curExt[16];
+    GetAsciiExt(name, curExt, sizeof(curExt));
+    if (curExt[0]) {
+        WCHAR *lastDot = wcsrchr(name, L'.');
+        if (lastDot) *lastDot = 0;
+    }
+
+    WCHAR extW[MAX_PATH];
+    if (!MultiByteToWideChar(CP_ACP, 0, dotExtA, -1, extW, MAX_PATH)) extW[0] = 0;
+    size_t len = wcslen(path);
+    if (len + wcslen(extW) < size) wcscat(path, extW);
+}
+
+/* 拡張子違いのエイリアスを変換テーブルから探す
+   (ステム "SUFxxxxxxxxxxxx" が一致するエントリの実パスを返す)
+   skipSue が TRUE なら .sue 自身のエントリは候補にしない        */
+static BOOL FindRealPathByAliasStemInTable(const char *stem, size_t stemLen, BOOL skipSue,
+                                           WCHAR *outReal, size_t outSize)
+{
+    if (!g_sharedAliases) return FALSE;
+
+    BOOL found = FALSE;
+    WaitForSingleObject(g_hAliasMutex, INFINITE);
+    LONG cnt = g_sharedAliases->count;
+    for (LONG i = 0; i < cnt; i++) {
+        if (!g_sharedAliases->entries[i].used) continue;
+        const char *a = g_sharedAliases->entries[i].alias;
+        if (_strnicmp(a, stem, stemLen) != 0) continue;
+        if (a[stemLen] != '.' && a[stemLen] != '\0') continue;
+        if (skipSue && _stricmp(a + stemLen, ".sue") == 0) continue;
+        wcsncpy(outReal, g_sharedAliases->entries[i].realPath, outSize - 1);
+        outReal[outSize - 1] = 0;
+        found = TRUE;
+        break;
+    }
+    ReleaseMutex(g_hAliasMutex);
+    return found;
+}
+
+/* 拡張子違いのエイリアスを、ディレクトリを実際にスキャンして探す */
+static BOOL FindRealPathByAliasStemInDir(const WCHAR *realDirW, const char *stem, size_t stemLen,
+                                         BOOL skipSue, WCHAR *outReal, size_t outSize)
+{
+    WCHAR pattern[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH, L"%s\\*", realDirW);
+    pattern[MAX_PATH - 1] = 0;
+
+    WIN32_FIND_DATAW wfd;
+    HANDLE h = FindFirstFileW(pattern, &wfd);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+
+    BOOL found = FALSE;
+    do {
+        if (wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        size_t wlen = wcslen(wfd.cFileName);
+        if (skipSue && wlen > 4 && _wcsicmp(wfd.cFileName + wlen - 4, L".sue") == 0) continue;
+
+        WCHAR entryFull[MAX_PATH];
+        _snwprintf(entryFull, MAX_PATH, L"%s\\%s", realDirW, wfd.cFileName);
+        entryFull[MAX_PATH - 1] = 0;
+
+        char candidateAlias[32];
+        ComputeDeterministicAlias(entryFull, wfd.cFileName, FALSE, candidateAlias, sizeof(candidateAlias));
+        if (GetFileAliasStemLen(candidateAlias) == stemLen &&
+            _strnicmp(candidateAlias, stem, stemLen) == 0) {
+            wcsncpy(outReal, entryFull, outSize - 1);
+            outReal[outSize - 1] = 0;
+            found = TRUE;
+            break;
+        }
+    } while (FindNextFileW(h, &wfd));
+    FindClose(h);
+    return found;
+}
+
 /* パス1階層分の仮想ANSI名が変換テーブルにあれば実Unicodeフルパスを返す
-   末尾が ".sue" (書庫のカタログファイル) の場合は、拡張子を除いた
-   部分が一致するエイリアスを探して対応する                        */
+   テーブルに完全一致が無くても、拡張子だけが違うエイリアス
+   (ステム "SUFxxxxxxxxxxxx" が一致するもの) があれば、その実パスの
+   拡張子を付け替えて返す                                          */
 static int ResolveAliasComponent(const char *component, WCHAR *outReal, size_t outSize)
 {
     if (strncmp(component, "SUF", 3) != 0 && strncmp(component, "SUD", 3) != 0) return 0;
@@ -332,59 +432,31 @@ static int ResolveAliasComponent(const char *component, WCHAR *outReal, size_t o
     ReleaseMutex(g_hAliasMutex);
     if (found) return 1;
 
-    /* Susieは書庫のカタログファイルを「拡張子を.sueに置き換えたファイル名」
-       (例: "archive.zip" -> "archive.sue") で生成する。仮想ANSIファイル名
-       だと "SUFxxxxxxxxxxxx.sue" になり元の "SUFxxxxxxxxxxxx.zip" と一致しないため、
-       拡張子を除いた部分が一致する仮想ANSIファイル名を探す      */
-    size_t len = strlen(component);
-    if (len > 4 && _stricmp(component + len - 4, ".sue") == 0) {
-        const char *dot = strchr(component, '.');
-        size_t prefixLen = dot ? (size_t)(dot - component) : (len - 4);
+    /* 拡張子違いのファイルを、同じ名前(ステム)で扱うケース:
+       - Susieは書庫のカタログファイルを「拡張子を.sueに置き換えたファイル名」
+         (例: "archive.zip" -> "archive.sue") で生成する。仮想ANSIファイル名
+         だと "SUFxxxxxxxxxxxx.sue" になり、まだ存在しない.sueは対応表に無い
+       - 逆に.sueを直接開いた(ドラッグ&ドロップ等)場合、Susieは.sueの仮想ANSI名の
+         拡張子を置き換えて書庫 "SUFxxxxxxxxxxxx.zip" を開こうとするが、
+         仮想ANSI名のハッシュ値は.sueの実パスから計算したものなので、
+         書庫自身のエイリアスとは一致しない
+       いずれも、ステムが一致するエイリアスの実パスの拡張子を付け替えて解決する */
+    size_t stemLen = GetFileAliasStemLen(component);
+    if (stemLen == 0) return 0;
 
-        char prefix[40];
-        if (prefixLen > 0 && prefixLen < sizeof(prefix)) {
-            memcpy(prefix, component, prefixLen);
-            prefix[prefixLen] = 0;
+    WCHAR matchedReal[MAX_PATH];
+    if (!FindRealPathByAliasStemInTable(component, stemLen, FALSE, matchedReal, MAX_PATH)) return 0;
 
-            WCHAR matchedReal[MAX_PATH] = L"";
-            BOOL matched = FALSE;
-
-            WaitForSingleObject(g_hAliasMutex, INFINITE);
-            LONG cnt2 = g_sharedAliases->count;
-            for (LONG i = 0; i < cnt2; i++) {
-                if (!g_sharedAliases->entries[i].used) continue;
-                const char *a = g_sharedAliases->entries[i].alias;
-                /* ハッシュ部分が完全一致するエイリアスを探す */
-                if (_strnicmp(a, prefix, prefixLen) == 0 &&
-                    (a[prefixLen] == '.' || a[prefixLen] == '\0')) {
-                    wcsncpy(matchedReal, g_sharedAliases->entries[i].realPath, MAX_PATH - 1);
-                    matchedReal[MAX_PATH - 1] = 0;
-                    matched = TRUE;
-                    break;
-                }
-            }
-            ReleaseMutex(g_hAliasMutex);
-
-            if (matched) {
-                /* 拡張子部分(最後の '\' より後ろの最後の '.') を .sue に置き換える */
-                WCHAR *lastBs = wcsrchr(matchedReal, L'\\');
-                WCHAR *searchFrom = lastBs ? lastBs + 1 : matchedReal;
-                WCHAR *lastDot = wcsrchr(searchFrom, L'.');
-                if (lastDot) *lastDot = 0;
-
-                _snwprintf(outReal, outSize, L"%s.sue", matchedReal);
-                outReal[outSize - 1] = 0;
-                return 1;
-            }
-        }
-    }
-
-    return 0;
+    ReplaceFileExtW(matchedReal, MAX_PATH, component + stemLen);
+    wcsncpy(outReal, matchedReal, outSize - 1);
+    outReal[outSize - 1] = 0;
+    return 1;
 }
 
 /* 変換テーブルに存在しない仮想ANSI名を、指定ディレクトリを実際にスキャンして
  * 各エントリの仮想ANSI名を計算し、答え合わせして解決する
- * (Susie再起動直後など、変換テーブルが空でも変換できるようにするため)   */
+ * (Susie再起動直後など、変換テーブルが空でも変換できるようにするため)
+ * 完全一致が無ければ、拡張子だけが違うエントリ(ステム一致)で解決する  */
 static BOOL TryResolveByLiveDirectoryScan(const WCHAR *realDirW, const char *aliasComponent,
                                            WCHAR *outReal, size_t outSize)
 {
@@ -422,8 +494,28 @@ static BOOL TryResolveByLiveDirectoryScan(const WCHAR *realDirW, const char *ali
 
     if (found) {
         Log("  ディレクトリ再スキャンで解決: \"%s\" -> \"%s\"", A2U(aliasComponent), W2U(outReal));
+        return TRUE;
     }
-    return found;
+
+    /* 拡張子違いのエントリで解決 (ResolveAliasComponent の説明を参照) */
+    size_t stemLen = GetFileAliasStemLen(aliasComponent);
+    if (stemLen == 0) return FALSE;
+
+    WCHAR matchedReal[MAX_PATH];
+    if (!FindRealPathByAliasStemInDir(realDirW, aliasComponent, stemLen, FALSE, matchedReal, MAX_PATH))
+        return FALSE;
+
+    /* ステムの由来になったファイルも対応表に登録しておく */
+    {
+        const WCHAR *bs = wcsrchr(matchedReal, L'\\');
+        char dummyAlias[32];
+        RegisterAliasEx(matchedReal, bs ? bs + 1 : matchedReal, FALSE, dummyAlias, sizeof(dummyAlias));
+    }
+    ReplaceFileExtW(matchedReal, MAX_PATH, aliasComponent + stemLen);
+    wcsncpy(outReal, matchedReal, outSize - 1);
+    outReal[outSize - 1] = 0;
+    Log("  ディレクトリ再スキャンで解決(拡張子違い): \"%s\" -> \"%s\"", A2U(aliasComponent), W2U(outReal));
+    return TRUE;
 }
 
 /* パスを '\' 区切りで1階層ずつ調べ、エイリアスに一致した階層を実パスに
@@ -570,6 +662,7 @@ typedef struct {
     HANDLE hFindW;
     int    inUse;
     WCHAR  dir[MAX_PATH];   /* 検索対象ディレクトリ (末尾 '\\' 付き) */
+    char   aliasStem[ALIAS_STEM_LEN + 1]; /* "SUFxxxxxxxxxxxx.*" のような検索なら、そのステム */
 } FindSession;
 
 static FindSession g_sessions[MAX_SESSIONS];
@@ -581,6 +674,7 @@ static FindSession *AllocSession(void)
     for (int i = 0; i < MAX_SESSIONS; i++) {
         if (!g_sessions[i].inUse) {
             g_sessions[i].inUse = 1;
+            g_sessions[i].aliasStem[0] = 0;
             LeaveCriticalSection(&g_sessLock);
             return &g_sessions[i];
         }
@@ -630,12 +724,23 @@ static void ConvertFindDataAndAlias(const FindSession *s,
     out->nFileSizeLow     = wfd->nFileSizeLow;
 
     char ansiName[MAX_PATH];
+    char asciiExt[16];
     if (IsAnsiSafe(wfd->cFileName, ansiName, sizeof(ansiName))) {
         /* ケース1: 長い名前がそのままANSIセーフ */
         strncpy(out->cFileName, ansiName, MAX_PATH - 1);
         if (!IsAnsiSafe(wfd->cAlternateFileName, out->cAlternateFileName, sizeof(out->cAlternateFileName)))
             out->cAlternateFileName[0] = 0;
         Log("  長い名前をそのまま使用: %s", A2U(ansiName));
+    } else if (s->aliasStem[0] && !(wfd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+               (GetAsciiExt(wfd->cFileName, asciiExt, sizeof(asciiExt)), asciiExt[0] || !wcschr(wfd->cFileName, L'.'))) {
+        /* ケース3: "SUFxxxxxxxxxxxx.*" のような検索。呼び出し元が指定したステムに
+           拡張子を付けて返す (ステム一致で解決できる)                      */
+        if (asciiExt[0])
+            _snprintf(out->cFileName, MAX_PATH, "%s.%s", s->aliasStem, asciiExt);
+        else
+            _snprintf(out->cFileName, MAX_PATH, "%s", s->aliasStem);
+        out->cFileName[MAX_PATH - 1] = 0;
+        Log("  エイリアス(ステム指定)を使用: %s", out->cFileName);
     } else {
         /* ケース2: 仮想ANSI名を発行して対応表に記録する
            (ファイル名だけでなく、ディレクトリ名の場合も同様に扱う。
@@ -821,6 +926,33 @@ static HANDLE WINAPI Hook_FindFirstFileA(LPCSTR lpFileName, LPWIN32_FIND_DATAA l
     WCHAR wildcardW[MAX_PATH];
     MultiByteToWideChar(CP_ACP, 0, wildcardA, -1, wildcardW, MAX_PATH);
 
+    /* "SUFxxxxxxxxxxxx.*" のように、ステムが仮想ANSI名で拡張子だけがワイルドカードの検索
+       (例: .sueを直接開いたとき、対応する書庫を探す) は、ステムを実ファイル名に戻す */
+    char aliasStem[ALIAS_STEM_LEN + 1] = "";
+    size_t stemLen = GetFileAliasStemLen(wildcardA);
+    if (stemLen > 0 && wildcardA[stemLen] == '.') {
+        WCHAR realDirNoBs[MAX_PATH];
+        wcsncpy(realDirNoBs, dirW, MAX_PATH - 1);
+        realDirNoBs[MAX_PATH - 1] = 0;
+        size_t dl = wcslen(realDirNoBs);
+        if (dl > 0 && realDirNoBs[dl - 1] == L'\\') realDirNoBs[dl - 1] = 0;
+
+        WCHAR matchedReal[MAX_PATH];
+        if (FindRealPathByAliasStemInTable(wildcardA, stemLen, FALSE, matchedReal, MAX_PATH) ||
+            (realDirNoBs[0] &&
+             FindRealPathByAliasStemInDir(realDirNoBs, wildcardA, stemLen, FALSE, matchedReal, MAX_PATH))) {
+            ReplaceFileExtW(matchedReal, MAX_PATH, "");
+            const WCHAR *bs = wcsrchr(matchedReal, L'\\');
+            WCHAR restW[MAX_PATH];
+            MultiByteToWideChar(CP_ACP, 0, wildcardA + stemLen, -1, restW, MAX_PATH);
+            _snwprintf(wildcardW, MAX_PATH, L"%s%s", bs ? bs + 1 : matchedReal, restW);
+            wildcardW[MAX_PATH - 1] = 0;
+            memcpy(aliasStem, wildcardA, stemLen);
+            aliasStem[stemLen] = 0;
+            Log("  ステムのエイリアス解決: \"%s\" -> \"%s\"", A2U(wildcardA), W2U(wildcardW));
+        }
+    }
+
     WCHAR patternW[MAX_PATH];
     _snwprintf(patternW, MAX_PATH, L"%s%s", dirW, wildcardW);
     patternW[MAX_PATH - 1] = 0;
@@ -840,6 +972,7 @@ static HANDLE WINAPI Hook_FindFirstFileA(LPCSTR lpFileName, LPWIN32_FIND_DATAA l
     }
     s->hFindW = hReal;
     wcsncpy(s->dir, dirW, MAX_PATH - 1);
+    strcpy(s->aliasStem, aliasStem);
 
     ConvertFindDataAndAlias(s, &wfd, lpFindData);
 
@@ -1483,8 +1616,10 @@ static UINT WINAPI Hook_GetPrivateProfileIntA(LPCSTR lpAppName, LPCSTR lpKeyName
 /* ------------------------------------------------------------------ */
 
 /* .sueファイル名から、対応する書庫の本物のパスを見つける
-   対応表 -> ディレクトリ再スキャンの順に探す */
-static BOOL FindArchiveRealPathForSue(const char *sueComponent, const WCHAR *containingDirW,
+   対応表 -> ディレクトリ再スキャンの順に探す
+   realSueNameW: .sueの実ファイル名 (エイリアス解決後。不明なら NULL) */
+static BOOL FindArchiveRealPathForSue(const char *sueComponent, const WCHAR *realSueNameW,
+                                       const WCHAR *containingDirW,
                                        WCHAR *outArchiveReal, size_t outSize)
 {
     size_t len = strlen(sueComponent);
@@ -1497,30 +1632,27 @@ static BOOL FindArchiveRealPathForSue(const char *sueComponent, const WCHAR *con
     memcpy(stem, sueComponent, stemLen);
     stem[stemLen] = 0;
 
-    /* 1. まず変換テーブルを探す */
-    if (g_sharedAliases) {
-        WaitForSingleObject(g_hAliasMutex, INFINITE);
-        LONG cnt = g_sharedAliases->count;
-        for (LONG i = 0; i < cnt; i++) {
-            if (!g_sharedAliases->entries[i].used) continue;
-            const char *a = g_sharedAliases->entries[i].alias;
-            if (_strnicmp(a, stem, stemLen) == 0 &&
-                (a[stemLen] == '.' || a[stemLen] == '\0')) {
-                wcsncpy(outArchiveReal, g_sharedAliases->entries[i].realPath, outSize - 1);
-                outArchiveReal[outSize - 1] = 0;
-                ReleaseMutex(g_hAliasMutex);
-                return TRUE;
-            }
-        }
-        ReleaseMutex(g_hAliasMutex);
-    }
+    /* 1. まず変換テーブルを探す
+          (.sueを直接開いた場合は.sue自身も対応表に載っているので、候補から除く) */
+    if (GetFileAliasStemLen(sueComponent) == stemLen &&
+        FindRealPathByAliasStemInTable(stem, stemLen, TRUE, outArchiveReal, outSize))
+        return TRUE;
 
     /* 2. 同じディレクトリを再スキャンして探す
           (a) エイリアス化されていた書庫: ハッシュ部分が一致するか
           (b) ANSIで安全な書庫: 実ファイル名全体が一致するか        */
     if (containingDirW && containingDirW[0]) {
-        WCHAR stemW[200];
-        MultiByteToWideChar(CP_ACP, 0, stem, -1, stemW, 200);
+        /* 実ファイル名が分かっていればそのステムで比べる
+           (.sueの仮想ANSI名のハッシュ値は書庫のものと異なるため、
+            .sueを直接開いた場合は実ファイル名でないと一致しない) */
+        WCHAR stemW[MAX_PATH];
+        if (realSueNameW && realSueNameW[0]) {
+            wcsncpy(stemW, realSueNameW, MAX_PATH - 1);
+            stemW[MAX_PATH - 1] = 0;
+            ReplaceFileExtW(stemW, MAX_PATH, "");
+        } else {
+            MultiByteToWideChar(CP_ACP, 0, stem, -1, stemW, MAX_PATH);
+        }
 
         WCHAR pattern[MAX_PATH];
         _snwprintf(pattern, MAX_PATH, L"%s\\*", containingDirW);
@@ -1650,8 +1782,11 @@ static void TrackSueHandleIfApplicable(const char *ansiFileName, const WCHAR *re
         if (!GetCurrentDirectoryW(MAX_PATH, dirW)) dirW[0] = 0;
     }
 
+    const WCHAR *realSueName = wcsrchr(resolvedSuePathW, L'\\');
+    realSueName = realSueName ? realSueName + 1 : resolvedSuePathW;
+
     WCHAR archiveReal[MAX_PATH];
-    if (FindArchiveRealPathForSue(base, dirW, archiveReal, MAX_PATH)) {
+    if (FindArchiveRealPathForSue(base, realSueName, dirW, archiveReal, MAX_PATH)) {
         RegisterSueHandle(h, archiveReal);
         Log("  .sueハンドルを追跡開始 (対応する書庫: %s)", W2U(archiveReal));
     }
