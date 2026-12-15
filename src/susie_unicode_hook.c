@@ -518,7 +518,62 @@ static BOOL TryResolveByLiveDirectoryScan(const WCHAR *realDirW, const char *ali
     return TRUE;
 }
 
-/* パスを '\' 区切りで1階層ずつ調べ、エイリアスに一致した階層を実パスに
+/* 最後に参照された.sueの実パス
+   .sueの中には、作成した時点の書庫の仮想ANSI名 ("SUFxxxxxxxxxxxx.zip") が
+   記録されている。仮想ANSI名のハッシュ値は書庫のフルパスから計算するため、
+   書庫を移動・改名すると記録された名前が解決できなくなる。その場合に備えて、
+   直前に開いた.sueと同じ名前(ステム)の書庫を代わりに探すために覚えておく */
+static WCHAR            g_lastSueRealPath[MAX_PATH];
+static CRITICAL_SECTION g_lastSueLock;
+
+static void RememberSueIfApplicable(const WCHAR *realPath)
+{
+    size_t len = wcslen(realPath);
+    if (len <= 4 || _wcsicmp(realPath + len - 4, L".sue") != 0) return;
+    if (!wcschr(realPath, L'\\')) return;
+    DWORD attrs = GetFileAttributesW(realPath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+
+    EnterCriticalSection(&g_lastSueLock);
+    wcsncpy(g_lastSueRealPath, realPath, MAX_PATH - 1);
+    g_lastSueRealPath[MAX_PATH - 1] = 0;
+    LeaveCriticalSection(&g_lastSueLock);
+}
+
+/* 解決できなかった仮想ANSIファイル名 "SUFxxxxxxxxxxxx.ext" を、realDirW にある
+   直前に開いた.sueと同じステムの実ファイル "<.sueのステム>.ext" に読み替える */
+static BOOL TryResolveBySueSibling(const WCHAR *realDirW, const char *aliasComponent,
+                                   WCHAR *outReal, size_t outSize)
+{
+    size_t stemLen = GetFileAliasStemLen(aliasComponent);
+    if (stemLen == 0 || aliasComponent[stemLen] != '.') return FALSE;
+    if (_stricmp(aliasComponent + stemLen, ".sue") == 0) return FALSE;
+
+    WCHAR candidate[MAX_PATH];
+    EnterCriticalSection(&g_lastSueLock);
+    wcsncpy(candidate, g_lastSueRealPath, MAX_PATH - 1);
+    candidate[MAX_PATH - 1] = 0;
+    LeaveCriticalSection(&g_lastSueLock);
+    if (!candidate[0]) return FALSE;
+
+    WCHAR *bs = wcsrchr(candidate, L'\\');
+    if (!bs) return FALSE;
+    *bs = 0;
+    if (_wcsicmp(candidate, realDirW) != 0) return FALSE;
+    *bs = L'\\';
+
+    ReplaceFileExtW(candidate, MAX_PATH, aliasComponent + stemLen);
+    DWORD attrs = GetFileAttributesW(candidate);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+
+    wcsncpy(outReal, candidate, outSize - 1);
+    outReal[outSize - 1] = 0;
+    Log("  .sueと同じ名前の書庫で解決 (書庫の移動・改名後の.sue): \"%s\" -> \"%s\"",
+        A2U(aliasComponent), W2U(outReal));
+    return TRUE;
+}
+
+/* パスを \' 区切りで1階層ずつ調べ、エイリアスに一致した階層を実パスに
    差し替えながら組み立て直す。"C:\SUDxxxxxxxxxxxx\SUFxxxxxxxxxxxx.jpg" のように
    Unicode名フォルダが何階層あっても解決できる。変換テーブルに無ければ
    TryResolveByLiveDirectoryScan で再解決を試みる。
@@ -573,6 +628,12 @@ static BOOL ResolveFullPathAliasesInPlace(WCHAR *work, WCHAR *outRealW, size_t o
             wcsncpy(realAccum, componentReal, MAX_PATH - 1);
             realAccum[MAX_PATH - 1] = 0;
             anyResolved = TRUE;
+        } else if (!first && realAccum[0] != 0 &&
+                   TryResolveBySueSibling(realAccum, tokA, componentReal, MAX_PATH)) {
+            /* .sueに記録された古い仮想ANSI名の書庫 */
+            wcsncpy(realAccum, componentReal, MAX_PATH - 1);
+            realAccum[MAX_PATH - 1] = 0;
+            anyResolved = TRUE;
         } else {
             /* エイリアスでない -> そのまま連結 */
             if (first) {
@@ -589,6 +650,8 @@ static BOOL ResolveFullPathAliasesInPlace(WCHAR *work, WCHAR *outRealW, size_t o
         first = FALSE;
         tok = wcstok_s(NULL, L"\\", &saveptr);
     }
+
+    if (anyResolved) RememberSueIfApplicable(realAccum);
 
     wcsncpy(outRealW, realAccum, outSizeChars - 1);
     outRealW[outSizeChars - 1] = 0;
@@ -1972,6 +2035,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
         g_hSelfModule = hinstDLL;
         InitializeCriticalSection(&g_sessLock);
         InitializeCriticalSection(&g_sueHandleLock);
+        InitializeCriticalSection(&g_lastSueLock);
         memset(g_sueHandles, 0, sizeof(g_sueHandles));
         memset(g_sessions, 0, sizeof(g_sessions));
 
@@ -1991,6 +2055,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
         if (g_hAliasMutex) CloseHandle(g_hAliasMutex);
         DeleteCriticalSection(&g_sessLock);
         DeleteCriticalSection(&g_sueHandleLock);
+        DeleteCriticalSection(&g_lastSueLock);
         break;
     }
     return TRUE;
