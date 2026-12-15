@@ -263,17 +263,22 @@ static void ComputeDeterministicAlias(const WCHAR *realFullPath, const WCHAR *re
     }
 }
 
+static void RegisterAliasName(const char *alias, const WCHAR *realFullPath, BOOL isDirectory);
+
 /* 実Unicodeパス名～仮想ANSIフォルダ名/ファイル名の対応関係を登録 */
 static void RegisterAliasEx(const WCHAR *realFullPath, const WCHAR *realFileName,
                              BOOL isDirectory, char *alias, size_t aliasSize)
 {
     ComputeDeterministicAlias(realFullPath, realFileName, isDirectory, alias, aliasSize);
+    /* 共有メモリが使えない場合、対応表への登録は諦めるが、
+       エイリアス名自体はハッシュで決まるので呼び出し元には返せる */
+    RegisterAliasName(alias, realFullPath, isDirectory);
+}
 
-    if (!g_sharedAliases) {
-        /* 共有メモリが使えない場合、対応表への登録は諦めるが、
-           エイリアス名自体はハッシュで決まるので呼び出し元には返せる */
-        return;
-    }
+/* 仮想ANSI名 alias と実Unicodeパス名の対応関係を、対応表に登録する */
+static void RegisterAliasName(const char *alias, const WCHAR *realFullPath, BOOL isDirectory)
+{
+    if (!g_sharedAliases) return;
 
     WaitForSingleObject(g_hAliasMutex, INFINITE);
 
@@ -568,6 +573,10 @@ static BOOL TryResolveBySueSibling(const WCHAR *realDirW, const char *aliasCompo
 
     wcsncpy(outReal, candidate, outSize - 1);
     outReal[outSize - 1] = 0;
+    /* この後Susieが.sueを書き戻すとき、記録された名前から作った
+       "SUFxxxxxxxxxxxx.sue" も元の.sueに解決できるよう、古い仮想ANSI名を
+       対応表に登録しておく (ステム一致で.sueに解決される) */
+    RegisterAliasName(aliasComponent, outReal, FALSE);
     Log("  .sueと同じ名前の書庫で解決 (書庫の移動・改名後の.sue): \"%s\" -> \"%s\"",
         A2U(aliasComponent), W2U(outReal));
     return TRUE;
